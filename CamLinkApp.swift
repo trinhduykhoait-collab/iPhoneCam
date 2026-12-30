@@ -1,8 +1,7 @@
 import SwiftUI
 import AVFoundation
 import Network
-import CoreImage
-import ImageIO
+import VideoToolbox
 
 @main
 struct CamLinkApp: App {
@@ -37,13 +36,16 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     let session = AVCaptureSession()
     private let q = DispatchQueue(label: "camlink")   // mọi xử lý chạy trên queue này
     private let output = AVCaptureVideoDataOutput()
-    private let ci = CIContext()
+    private var encoder: VTCompressionSession?
+    private var size = (Int32(0), Int32(0))
+    private var epoch = 0, inflight = 0
+    private var frames = 0, bytes = 0, dropped = 0, rtt = 0.0, mark = Date()
+    private var link = ""
     private var listener: NWListener?
     private var conn: NWConnection?
     private var device: AVCaptureDevice?
-    private var sending = false
     private var buffer = Data()
-    private var front = false, res = "720p", fps = 30, quality = 0.6
+    private var front = false, res = "720p", fps = 30, bitrate = 8.0
 
     func start() {
         AVCaptureDevice.requestAccess(for: .video) { ok in
@@ -84,15 +86,26 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             d.activeVideoMaxFrameDuration = t
             d.unlockForConfiguration()
         }
+        resetEncoder()
+    }
+
+    private func resetEncoder() {
+        if let e = encoder { VTCompressionSessionInvalidate(e) }
+        encoder = nil
+        epoch += 1
+        inflight = 0
     }
 
     private func listen() {
-        listener = try? NWListener(using: .tcp, on: 5000)
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        listener = try? NWListener(using: NWParameters(tls: nil, tcp: tcp), on: 5000)
         listener?.newConnectionHandler = { [weak self] c in
             guard let self = self else { return }
             self.conn?.cancel()
             self.conn = c
-            self.sending = false
+            self.resetEncoder()
+            self.link = "\(c.endpoint)".contains("127.0.0.1") ? "USB" : "Wi-Fi"
             self.buffer = Data()
             c.start(queue: self.q)
             self.receive(c)
@@ -126,9 +139,14 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         if let v = j["front"] as? Bool, v != front { front = v; reload = true }
         if let v = j["res"] as? String, v != res { res = v; reload = true }
         if let v = j["fps"] as? Int, v != fps { fps = v; reload = true }
-        if let v = j["quality"] as? Double { quality = v / 100 }
+        if let v = j["bitrate"] as? Double, v != bitrate { bitrate = v; reload = true }
+        if let v = j["rtt"] as? Double { rtt = v }
+        if let t = j["ping"] as? Double, let c = conn,
+           let d = try? JSONSerialization.data(withJSONObject: ["pong": t]) {
+            c.send(content: packet(1, d), completion: .idempotent)
+        }
         if reload { configure() }
-        guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
+        guard j["zoom"] != nil || j["torch"] != nil, let d = device, (try? d.lockForConfiguration()) != nil else { return }
         if let z = j["zoom"] as? Double {
             d.videoZoomFactor = max(1, min(CGFloat(z), d.maxAvailableVideoZoomFactor))
         }
@@ -136,19 +154,92 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         d.unlockForConfiguration()
     }
 
+    private func packet(_ type: UInt8, _ body: Data) -> Data {
+        var p = Data([type])
+        var n = UInt32(body.count).bigEndian
+        p.append(Data(bytes: &n, count: 4))
+        p.append(body)
+        return p
+    }
+
+    private func makeEncoder(_ w: Int32, _ h: Int32) {
+        resetEncoder()
+        size = (w, h)
+        VTCompressionSessionCreate(allocator: nil, width: w, height: h, codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
+            outputCallback: nil, refcon: nil, compressionSessionOut: &encoder)
+        guard let e = encoder else { return }
+        let props: [CFString: Any] = [
+            kVTCompressionPropertyKey_RealTime: true,
+            kVTCompressionPropertyKey_AllowFrameReordering: false,
+            kVTCompressionPropertyKey_ProfileLevel: kVTProfileLevel_H264_High_AutoLevel,
+            kVTCompressionPropertyKey_AverageBitRate: Int(bitrate * 1_000_000),
+            kVTCompressionPropertyKey_MaxKeyFrameInterval: fps * 2,
+            kVTCompressionPropertyKey_ExpectedFrameRate: fps
+        ]
+        VTSessionSetProperties(e, propertyDictionary: props as CFDictionary)
+    }
+
+    // Đổi dữ liệu của bộ nén sang dạng Annex B (có mã bắt đầu 00 00 00 01)
+    private func annexB(_ sb: CMSampleBuffer) -> Data? {
+        guard let block = CMSampleBufferGetDataBuffer(sb), let fmt = CMSampleBufferGetFormatDescription(sb) else { return nil }
+        let start = Data([0, 0, 0, 1])
+        var out = Data()
+        let att = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
+        if !(att?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false) {
+            for i in 0..<2 {
+                var ptr: UnsafePointer<UInt8>?
+                var n = 0
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: i,
+                    parameterSetPointerOut: &ptr, parameterSetSizeOut: &n,
+                    parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                if let p = ptr { out.append(start); out.append(p, count: n) }
+            }
+        }
+        var raw = [UInt8](repeating: 0, count: CMBlockBufferGetDataLength(block))
+        CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: raw.count, destination: &raw)
+        var i = 0
+        while i + 4 <= raw.count {
+            let n = raw[i..<i+4].reduce(0) { $0 << 8 | Int($1) }
+            guard i + 4 + n <= raw.count else { break }
+            out.append(start)
+            out.append(contentsOf: raw[(i+4)..<(i+4+n)])
+            i += 4 + n
+        }
+        return out
+    }
+
     func captureOutput(_ o: AVCaptureOutput, didOutput sb: CMSampleBuffer, from c: AVCaptureConnection) {
-        // Bỏ khung hình nếu mạng chưa gửi xong, để không bị trễ dồn
-        guard let conn = conn, !sending, let pb = CMSampleBufferGetImageBuffer(sb) else { return }
-        let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-        guard let jpg = ci.jpegRepresentation(of: CIImage(cvPixelBuffer: pb),
-                                              colorSpace: CGColorSpaceCreateDeviceRGB(),
-                                              options: [key: quality]) else { return }
-        var len = UInt32(jpg.count).bigEndian
-        var packet = Data(bytes: &len, count: 4)
-        packet.append(jpg)
-        sending = true
-        conn.send(content: packet, completion: .contentProcessed { [weak self] _ in
-            if conn === self?.conn { self?.sending = false }
-        })
+        guard let conn = conn, let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+        let w = Int32(CVPixelBufferGetWidth(pb)), h = Int32(CVPixelBufferGetHeight(pb))
+        let dt = Date().timeIntervalSince(mark)
+        if dt >= 1 {
+            let signal = rtt < 20 && dropped == 0 ? "Tốt" : (rtt < 60 ? "Trung bình" : "Yếu")
+            show(String(format: "%dx%d · %.0f fps · %.1f Mbps\n%@ · trễ mạng %.0f ms · bỏ %d khung · %@",
+                        w, h, Double(frames) / dt, Double(bytes) * 8 / dt / 1e6, link, rtt, dropped, signal))
+            frames = 0; bytes = 0; dropped = 0; mark = Date()
+        }
+        // Mạng nghẽn thì bỏ khung TRƯỚC khi nén, để không hỏng hình và không trễ dồn
+        if inflight >= 3 { dropped += 1; return }
+        if encoder == nil || size != (w, h) { makeEncoder(w, h) }
+        guard let e = encoder else { return }
+        inflight += 1
+        let id = epoch
+        let status = VTCompressionSessionEncodeFrame(e, imageBuffer: pb,
+            presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sb),
+            duration: .invalid, frameProperties: nil, infoFlagsOut: nil) { [weak self] st, _, out in
+            self?.q.async {
+                guard let self = self, id == self.epoch else { return }
+                guard st == noErr, let out = out, let body = self.annexB(out) else { self.resetEncoder(); return }
+                let p = self.packet(0, body)
+                conn.send(content: p, completion: .contentProcessed { [weak self] _ in
+                    guard let self = self, id == self.epoch else { return }
+                    self.inflight -= 1
+                    self.frames += 1
+                    self.bytes += p.count
+                })
+            }
+        }
+        if status != noErr { resetEncoder() }
     }
 }
