@@ -79,8 +79,17 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         let p = presets[res] ?? .hd1280x720
         session.sessionPreset = session.canSetSessionPreset(p) ? p : .hd1280x720
         session.commitConfiguration()
-        if let d = device, d.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.maxFrameRate >= Double(fps) }),
-           (try? d.lockForConfiguration()) != nil {
+        // Chọn đúng định dạng camera hỗ trợ FPS yêu cầu (preset mặc định thường chỉ 30 fps)
+        let width: Int32 = res == "4K" ? 3840 : (res == "1080p" ? 1920 : 1280)
+        let height: Int32 = res == "4K" ? 2160 : (res == "1080p" ? 1080 : 720)
+        let format = device?.formats.first { f in
+            let s = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            return s.width == width && s.height == height
+                && CMFormatDescriptionGetMediaSubType(f.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(fps) }
+        }
+        if let d = device, let f = format, (try? d.lockForConfiguration()) != nil {
+            d.activeFormat = f
             let t = CMTime(value: 1, timescale: CMTimeScale(fps))
             d.activeVideoMinFrameDuration = t
             d.activeVideoMaxFrameDuration = t
@@ -220,7 +229,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             frames = 0; bytes = 0; dropped = 0; mark = Date()
         }
         // Mạng nghẽn thì bỏ khung TRƯỚC khi nén, để không hỏng hình và không trễ dồn
-        if inflight >= 3 { dropped += 1; return }
+        if inflight >= 4 { dropped += 1; return }
         if encoder == nil || size != (w, h) { makeEncoder(w, h) }
         guard let e = encoder else { return }
         inflight += 1
