@@ -1,0 +1,21 @@
+name: Build IPA
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - run: >
+          xcodebuild -project CamLink.xcodeproj -target CamLink -sdk iphoneos
+          -configuration Release CODE_SIGNING_ALLOWED=NO SYMROOT="$PWD/build" build
+      - run: |
+          mkdir Payload
+          cp -R build/Release-iphoneos/CamLink.app Payload/
+          zip -r CamLink.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CamLink-ipa
+          path: CamLink.ipa
