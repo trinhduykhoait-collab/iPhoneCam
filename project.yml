@@ -1,0 +1,15 @@
+name: CamLink
+targets:
+  CamLink:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources: [CamLinkApp.swift]
+    info:
+      path: Info.plist
+      properties:
+        UILaunchScreen: {}
+        NSCameraUsageDescription: Dùng camera làm webcam
+        NSLocalNetworkUsageDescription: Kết nối với máy tính
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.example.camlink
