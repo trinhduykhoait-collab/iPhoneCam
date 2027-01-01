@@ -135,6 +135,9 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             self.link = "\(c.endpoint)".contains("127.0.0.1") ? "USB" : "Wi-Fi"
             self.buffer = Data()
             c.start(queue: self.q)
+            if let d = try? JSONSerialization.data(withJSONObject: ["hello": UIDevice.current.name, "ver": 3]) {
+                c.send(content: self.packet(1, d), completion: .idempotent)
+            }
             self.receive(c)
             self.show("Đã kết nối với máy tính")
         }
@@ -171,7 +174,8 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         if let v = j["teeth"] as? Double { teeth = v }
         if let v = j["rtt"] as? Double { rtt = v }
         if let t = j["ping"] as? Double, let c = conn,
-           let d = try? JSONSerialization.data(withJSONObject: ["pong": t]) {
+           let d = try? JSONSerialization.data(withJSONObject:
+               ["pong": t, "ver": 3, "person": mask != nil, "faces": lips.count] as [String: Any]) {
             c.send(content: packet(1, d), completion: .idempotent)
         }
         if reload { configure() }
@@ -329,7 +333,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         let dt = Date().timeIntervalSince(mark)
         if dt >= 1 {
             let signal = rtt < 20 && dropped == 0 ? "Tốt" : (rtt < 60 ? "Trung bình" : "Yếu")
-            show(String(format: "%dx%d · %.0f fps · %.1f Mbps\n%@ · trễ mạng %.0f ms · bỏ %d khung · %@",
+            show("Bản 3 · mờ \(Int(blur))% · răng \(Int(teeth))% · mặt: \(lips.count)\n" + String(format: "%dx%d · %.0f fps · %.1f Mbps\n%@ · trễ mạng %.0f ms · bỏ %d khung · %@",
                         ow, oh, Double(frames) / dt, Double(bytes) * 8 / dt / 1e6, link, rtt, dropped, signal))
             frames = 0; bytes = 0; dropped = 0; mark = Date()
         }
