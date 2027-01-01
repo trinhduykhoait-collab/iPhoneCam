@@ -43,8 +43,12 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private var epoch = 0, inflight = 0
     private var frames = 0, bytes = 0, dropped = 0, rtt = 0.0, mark = Date()
     private var link = ""
-    private var blur = false
-    private let ci = CIContext()
+    private var blur = 0.0, teeth = 0.0
+    private let analysis = DispatchQueue(label: "camlink.vision", qos: .userInitiated)
+    private var analyzing = false
+    private var mask: CIImage?
+    private var lips: [[CGPoint]] = []
+    private let ci = CIContext(options: [.cacheIntermediates: false])
     private var pool: CVPixelBufferPool?
     private var poolSize = (0, 0)
     private let segment: VNGeneratePersonSegmentationRequest = {
@@ -114,6 +118,8 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         if let e = encoder { VTCompressionSessionInvalidate(e) }
         encoder = nil
         epoch += 1
+        mask = nil
+        lips = []
         inflight = 0
     }
 
@@ -161,7 +167,8 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         if let v = j["res"] as? String, v != res { res = v; reload = true }
         if let v = j["fps"] as? Int, v != fps { fps = v; reload = true }
         if let v = j["bitrate"] as? Double, v != bitrate { bitrate = v; reload = true }
-        if let v = j["blur"] as? Bool { blur = v }
+        if let v = j["blur"] as? Double { blur = v }
+        if let v = j["teeth"] as? Double { teeth = v }
         if let v = j["rtt"] as? Double { rtt = v }
         if let t = j["ping"] as? Double, let c = conn,
            let d = try? JSONSerialization.data(withJSONObject: ["pong": t]) {
@@ -231,16 +238,69 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         return out
     }
 
-    private func blurred(_ pb: CVPixelBuffer) -> CVPixelBuffer? {
-        try? VNImageRequestHandler(cvPixelBuffer: pb, options: [:]).perform([segment])
-        guard let mask = segment.results?.first?.pixelBuffer else { return nil }
-        let img = CIImage(cvPixelBuffer: pb)
-        let m = CIImage(cvPixelBuffer: mask)
-        let fit = m.transformed(by: CGAffineTransform(scaleX: img.extent.width / m.extent.width,
-                                                      y: img.extent.height / m.extent.height))
-        let bg = img.clampedToExtent().applyingGaussianBlur(sigma: Double(img.extent.height) / 60).cropped(to: img.extent)
-        let mixed = img.applyingFilter("CIBlendWithMask",
-            parameters: [kCIInputBackgroundImageKey: bg, kCIInputMaskImageKey: fit])
+    // Nhận diện chạy ở luồng riêng; khung hình dùng kết quả mới nhất nên không phải chờ
+    private func analyze(_ pb: CVPixelBuffer) {
+        guard !analyzing else { return }
+        analyzing = true
+        let wantMask = blur > 0, wantFace = teeth > 0
+        let id = epoch
+        analysis.async {
+            let face = VNDetectFaceLandmarksRequest()
+            var requests: [VNRequest] = []
+            if wantMask { requests.append(self.segment) }
+            if wantFace { requests.append(face) }
+            try? VNImageRequestHandler(cvPixelBuffer: pb, options: [:]).perform(requests)
+            let m = wantMask ? self.segment.results?.first.map { CIImage(cvPixelBuffer: $0.pixelBuffer) } : nil
+            let size = CGSize(width: CVPixelBufferGetWidth(pb) / 4, height: CVPixelBufferGetHeight(pb) / 4)
+            let mouths = (face.results ?? []).compactMap { $0.landmarks?.innerLips?.pointsInImage(imageSize: size) }
+            self.q.async {
+                self.analyzing = false
+                guard id == self.epoch else { return }
+                self.mask = m
+                self.lips = mouths
+            }
+        }
+    }
+
+    private func whiten(_ img: CIImage) -> CIImage {
+        let w = Int(img.extent.width) / 4, h = Int(img.extent.height) / 4
+        guard !lips.isEmpty, let g = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return img }
+        g.setFillColor(gray: 1, alpha: 1)
+        for points in lips { g.addLines(between: points); g.closePath(); g.fillPath() }
+        guard let cg = g.makeImage() else { return img }
+        let area = CIImage(cgImage: cg).applyingGaussianBlur(sigma: 1.5)
+            .transformed(by: CGAffineTransform(scaleX: 4, y: 4)).cropped(to: img.extent)
+        // Chỉ lấy điểm đủ sáng trong miệng (răng), bỏ khoang miệng tối
+        let lum = CIVector(x: 1.2, y: 2.4, z: 0.4, w: 0)
+        let bright = img.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": lum, "inputGVector": lum, "inputBVector": lum,
+            "inputBiasVector": CIVector(x: -1.4, y: -1.4, z: -1.4, w: 0)
+        ]).applyingFilter("CIColorClamp")
+        let toothMask = area.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: bright])
+        let k = teeth / 100
+        let white = img.applyingFilter("CIColorControls", parameters: [
+            kCIInputSaturationKey: 1 - 0.7 * k, kCIInputBrightnessKey: 0.12 * k])
+        return white.applyingFilter("CIBlendWithMask",
+            parameters: [kCIInputBackgroundImageKey: img, kCIInputMaskImageKey: toothMask])
+    }
+
+    private func effects(_ pb: CVPixelBuffer) -> CVPixelBuffer? {
+        analyze(pb)
+        var mixed = CIImage(cvPixelBuffer: pb)
+        let extent = mixed.extent
+        if teeth > 0 { mixed = whiten(mixed) }
+        if blur > 0, let m = mask {
+            let fit = m.transformed(by: CGAffineTransform(scaleX: extent.width / m.extent.width,
+                                                          y: extent.height / m.extent.height))
+            // Làm mờ trên ảnh thu nhỏ 1/4 rồi phóng lại: nhẹ hơn nhiều
+            let small = mixed.transformed(by: CGAffineTransform(scaleX: 0.25, y: 0.25))
+            let bg = small.clampedToExtent()
+                .applyingGaussianBlur(sigma: blur / 100 * Double(extent.height) / 120)
+                .transformed(by: CGAffineTransform(scaleX: 4, y: 4)).cropped(to: extent)
+            mixed = mixed.applyingFilter("CIBlendWithMask",
+                parameters: [kCIInputBackgroundImageKey: bg, kCIInputMaskImageKey: fit])
+        }
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         if pool == nil || poolSize != (w, h) {
             let attrs: [CFString: Any] = [
@@ -253,7 +313,10 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
         var out: CVPixelBuffer?
         if let p = pool { CVPixelBufferPoolCreatePixelBuffer(nil, p, &out) }
-        if let o = out { ci.render(mixed, to: o) }
+        if let o = out {
+            CVBufferPropagateAttachments(pb, o)
+            ci.render(mixed, to: o)
+        }
         return out
     }
 
@@ -274,7 +337,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         if inflight >= 4 { dropped += 1; return }
         if encoder == nil || size != (ow, oh) { makeEncoder(ow, oh) }
         guard let e = encoder else { return }
-        let image = blur ? (blurred(pb) ?? pb) : pb
+        let image = blur > 0 || teeth > 0 ? (effects(pb) ?? pb) : pb
         inflight += 1
         let id = epoch
         let status = VTCompressionSessionEncodeFrame(e, imageBuffer: image,
