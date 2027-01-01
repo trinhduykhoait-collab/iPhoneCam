@@ -2,6 +2,8 @@ import SwiftUI
 import AVFoundation
 import Network
 import VideoToolbox
+import Vision
+import CoreImage
 
 @main
 struct CamLinkApp: App {
@@ -41,6 +43,16 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private var epoch = 0, inflight = 0
     private var frames = 0, bytes = 0, dropped = 0, rtt = 0.0, mark = Date()
     private var link = ""
+    private var blur = false
+    private let ci = CIContext()
+    private var pool: CVPixelBufferPool?
+    private var poolSize = (0, 0)
+    private let segment: VNGeneratePersonSegmentationRequest = {
+        let r = VNGeneratePersonSegmentationRequest()
+        r.qualityLevel = .balanced
+        r.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        return r
+    }()
     private var listener: NWListener?
     private var conn: NWConnection?
     private var device: AVCaptureDevice?
@@ -75,13 +87,13 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             session.addOutput(output)
         }
         let presets: [String: AVCaptureSession.Preset] =
-            ["720p": .hd1280x720, "1080p": .hd1920x1080, "4K": .hd4K3840x2160]
+            ["720p": .hd1280x720, "1080p": .hd1920x1080, "2K": .hd4K3840x2160, "4K": .hd4K3840x2160]
         let p = presets[res] ?? .hd1280x720
         session.sessionPreset = session.canSetSessionPreset(p) ? p : .hd1280x720
         session.commitConfiguration()
         // Chọn đúng định dạng camera hỗ trợ FPS yêu cầu (preset mặc định thường chỉ 30 fps)
-        let width: Int32 = res == "4K" ? 3840 : (res == "1080p" ? 1920 : 1280)
-        let height: Int32 = res == "4K" ? 2160 : (res == "1080p" ? 1080 : 720)
+        let width: Int32 = res == "4K" || res == "2K" ? 3840 : (res == "1080p" ? 1920 : 1280)
+        let height: Int32 = res == "4K" || res == "2K" ? 2160 : (res == "1080p" ? 1080 : 720)
         let format = device?.formats.first { f in
             let s = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
             return s.width == width && s.height == height
@@ -149,6 +161,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         if let v = j["res"] as? String, v != res { res = v; reload = true }
         if let v = j["fps"] as? Int, v != fps { fps = v; reload = true }
         if let v = j["bitrate"] as? Double, v != bitrate { bitrate = v; reload = true }
+        if let v = j["blur"] as? Bool { blur = v }
         if let v = j["rtt"] as? Double { rtt = v }
         if let t = j["ping"] as? Double, let c = conn,
            let d = try? JSONSerialization.data(withJSONObject: ["pong": t]) {
@@ -218,23 +231,53 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         return out
     }
 
+    private func blurred(_ pb: CVPixelBuffer) -> CVPixelBuffer? {
+        try? VNImageRequestHandler(cvPixelBuffer: pb, options: [:]).perform([segment])
+        guard let mask = segment.results?.first?.pixelBuffer else { return nil }
+        let img = CIImage(cvPixelBuffer: pb)
+        let m = CIImage(cvPixelBuffer: mask)
+        let fit = m.transformed(by: CGAffineTransform(scaleX: img.extent.width / m.extent.width,
+                                                      y: img.extent.height / m.extent.height))
+        let bg = img.clampedToExtent().applyingGaussianBlur(sigma: Double(img.extent.height) / 60).cropped(to: img.extent)
+        let mixed = img.applyingFilter("CIBlendWithMask",
+            parameters: [kCIInputBackgroundImageKey: bg, kCIInputMaskImageKey: fit])
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        if pool == nil || poolSize != (w, h) {
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferWidthKey: w, kCVPixelBufferHeightKey: h,
+                kCVPixelBufferPixelFormatTypeKey: CVPixelBufferGetPixelFormatType(pb),
+                kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()
+            ]
+            CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &pool)
+            poolSize = (w, h)
+        }
+        var out: CVPixelBuffer?
+        if let p = pool { CVPixelBufferPoolCreatePixelBuffer(nil, p, &out) }
+        if let o = out { ci.render(mixed, to: o) }
+        return out
+    }
+
     func captureOutput(_ o: AVCaptureOutput, didOutput sb: CMSampleBuffer, from c: AVCaptureConnection) {
         guard let conn = conn, let pb = CMSampleBufferGetImageBuffer(sb) else { return }
         let w = Int32(CVPixelBufferGetWidth(pb)), h = Int32(CVPixelBufferGetHeight(pb))
+        // 2K: quay 4K rồi bộ nén tự thu xuống 2560x1440
+        let scale = res == "2K" && w > 2560
+        let ow: Int32 = scale ? 2560 : w, oh: Int32 = scale ? 1440 : h
         let dt = Date().timeIntervalSince(mark)
         if dt >= 1 {
             let signal = rtt < 20 && dropped == 0 ? "Tốt" : (rtt < 60 ? "Trung bình" : "Yếu")
             show(String(format: "%dx%d · %.0f fps · %.1f Mbps\n%@ · trễ mạng %.0f ms · bỏ %d khung · %@",
-                        w, h, Double(frames) / dt, Double(bytes) * 8 / dt / 1e6, link, rtt, dropped, signal))
+                        ow, oh, Double(frames) / dt, Double(bytes) * 8 / dt / 1e6, link, rtt, dropped, signal))
             frames = 0; bytes = 0; dropped = 0; mark = Date()
         }
         // Mạng nghẽn thì bỏ khung TRƯỚC khi nén, để không hỏng hình và không trễ dồn
         if inflight >= 4 { dropped += 1; return }
-        if encoder == nil || size != (w, h) { makeEncoder(w, h) }
+        if encoder == nil || size != (ow, oh) { makeEncoder(ow, oh) }
         guard let e = encoder else { return }
+        let image = blur ? (blurred(pb) ?? pb) : pb
         inflight += 1
         let id = epoch
-        let status = VTCompressionSessionEncodeFrame(e, imageBuffer: pb,
+        let status = VTCompressionSessionEncodeFrame(e, imageBuffer: image,
             presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sb),
             duration: .invalid, frameProperties: nil, infoFlagsOut: nil) { [weak self] st, _, out in
             self?.q.async {
