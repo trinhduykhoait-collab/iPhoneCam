@@ -15,7 +15,15 @@ struct CamLinkApp: App {
                 Text(s.status).padding().background(.black.opacity(0.6))
                     .foregroundColor(.white).cornerRadius(10).padding()
             }
-            .onAppear { UIApplication.shared.isIdleTimerDisabled = true; s.start() }
+            .overlay {
+                if s.dark { Color.black.ignoresSafeArea().onTapGesture { s.setScreen(off: false) } }
+            }
+            .statusBar(hidden: s.dark)
+            .onAppear {
+                UIApplication.shared.isIdleTimerDisabled = true
+                UIDevice.current.isBatteryMonitoringEnabled = true
+                s.start()
+            }
         }
     }
 }
@@ -36,6 +44,19 @@ struct Preview: UIViewRepresentable {
 final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published var status = "Đang khởi động..."
     let session = AVCaptureSession()
+    @Published var dark = false
+    private var screenOff = false
+    private var brightness: CGFloat = 0.5
+
+    func setScreen(off: Bool) {
+        DispatchQueue.main.async {
+            guard off != self.dark else { return }
+            if off { self.brightness = UIScreen.main.brightness }
+            UIScreen.main.brightness = off ? 0 : self.brightness
+            self.dark = off
+            self.q.async { self.screenOff = off }
+        }
+    }
     private let q = DispatchQueue(label: "camlink")   // mọi xử lý chạy trên queue này
     private let output = AVCaptureVideoDataOutput()
     private var encoder: VTCompressionSession?
@@ -48,7 +69,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private var analyzing = false
     private var mask: CIImage?
     private var lips: [[CGPoint]] = []
-    private let ci = CIContext(options: [.cacheIntermediates: false])
+    private let ci = CIContext(options: [.cacheIntermediates: false, .workingColorSpace: NSNull()])
     private var pool: CVPixelBufferPool?
     private var poolSize = (0, 0)
     private let segment: VNGeneratePersonSegmentationRequest = {
@@ -135,7 +156,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             self.link = "\(c.endpoint)".contains("127.0.0.1") ? "USB" : "Wi-Fi"
             self.buffer = Data()
             c.start(queue: self.q)
-            if let d = try? JSONSerialization.data(withJSONObject: ["hello": UIDevice.current.name, "ver": 3]) {
+            if let d = try? JSONSerialization.data(withJSONObject: ["hello": UIDevice.current.name, "ver": 4]) {
                 c.send(content: self.packet(1, d), completion: .idempotent)
             }
             self.receive(c)
@@ -157,6 +178,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             if done || err != nil {
                 c.cancel()
                 self.conn = nil
+                self.setScreen(off: false)
                 self.show("Mất kết nối, đang chờ lại")
             } else {
                 self.receive(c)
@@ -169,13 +191,15 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         if let v = j["front"] as? Bool, v != front { front = v; reload = true }
         if let v = j["res"] as? String, v != res { res = v; reload = true }
         if let v = j["fps"] as? Int, v != fps { fps = v; reload = true }
-        if let v = j["bitrate"] as? Double, v != bitrate { bitrate = v; reload = true }
+        if let v = j["bitrate"] as? Double, v != bitrate { bitrate = v; resetEncoder() }
         if let v = j["blur"] as? Double { blur = v }
         if let v = j["teeth"] as? Double { teeth = v }
+        if let v = j["screen"] as? Bool { setScreen(off: !v) }
         if let v = j["rtt"] as? Double { rtt = v }
         if let t = j["ping"] as? Double, let c = conn,
            let d = try? JSONSerialization.data(withJSONObject:
-               ["pong": t, "ver": 3, "person": mask != nil, "faces": lips.count] as [String: Any]) {
+               ["pong": t, "ver": 4, "screen": !screenOff,
+                "battery": Int(UIDevice.current.batteryLevel * 100), "person": mask != nil, "faces": lips.count] as [String: Any]) {
             c.send(content: packet(1, d), completion: .idempotent)
         }
         if reload { configure() }
@@ -253,14 +277,24 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             var requests: [VNRequest] = []
             if wantMask { requests.append(self.segment) }
             if wantFace { requests.append(face) }
-            try? VNImageRequestHandler(cvPixelBuffer: pb, options: [:]).perform(requests)
-            let m = wantMask ? self.segment.results?.first.map { CIImage(cvPixelBuffer: $0.pixelBuffer) } : nil
+            try? VNImageRequestHandler(cvPixelBuffer: pb, orientation: .right, options: [:]).perform(requests)
+            let m = wantMask ? self.segment.results?.first.map { CIImage(cvPixelBuffer: $0.pixelBuffer).oriented(.left) } : nil
             let size = CGSize(width: CVPixelBufferGetWidth(pb) / 4, height: CVPixelBufferGetHeight(pb) / 4)
-            let mouths = (face.results ?? []).compactMap { $0.landmarks?.innerLips?.pointsInImage(imageSize: size) }
+            let mouths = (face.results ?? []).compactMap { $0.landmarks?.innerLips?
+                .pointsInImage(imageSize: CGSize(width: size.height, height: size.width))
+                .map { CGPoint(x: size.width - $0.y, y: $0.x) } }
             self.q.async {
                 self.analyzing = false
                 guard id == self.epoch else { return }
-                self.mask = m
+                self.mask = m.flatMap { new -> CIImage? in
+                    var mixed = new
+                    if let old = self.mask, old.extent == new.extent {
+                        mixed = old.applyingFilter("CIDissolveTransition",
+                            parameters: [kCIInputTargetImageKey: new, kCIInputTimeKey: 0.65])
+                    }
+                    // kết xuất ngay để các phép trộn không nối chuỗi dài mãi
+                    return self.ci.createCGImage(mixed, from: new.extent).map { CIImage(cgImage: $0) }
+                }
                 self.lips = mouths
             }
         }
@@ -271,12 +305,14 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         guard !lips.isEmpty, let g = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return img }
         g.setFillColor(gray: 1, alpha: 1)
-        for points in lips { g.addLines(between: points); g.closePath(); g.fillPath() }
+        g.setStrokeColor(gray: 1, alpha: 1)
+        g.setLineWidth(2)
+        for points in lips { g.addLines(between: points); g.closePath(); g.drawPath(using: .fillStroke) }
         guard let cg = g.makeImage() else { return img }
         let area = CIImage(cgImage: cg).applyingGaussianBlur(sigma: 1.5)
             .transformed(by: CGAffineTransform(scaleX: 4, y: 4)).cropped(to: img.extent)
         // Chỉ lấy điểm đủ sáng trong miệng (răng), bỏ khoang miệng tối
-        let lum = CIVector(x: 1.2, y: 2.4, z: 0.4, w: 0)
+        let lum = CIVector(x: 0, y: 3, z: 1, w: 0)  // răng sáng hơn lợi và lưỡi
         let bright = img.applyingFilter("CIColorMatrix", parameters: [
             "inputRVector": lum, "inputGVector": lum, "inputBVector": lum,
             "inputBiasVector": CIVector(x: -1.4, y: -1.4, z: -1.4, w: 0)
@@ -284,7 +320,8 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         let toothMask = area.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: bright])
         let k = teeth / 100
         let white = img.applyingFilter("CIColorControls", parameters: [
-            kCIInputSaturationKey: 1 - 0.7 * k, kCIInputBrightnessKey: 0.12 * k])
+            kCIInputSaturationKey: 1 - 0.85 * k, kCIInputBrightnessKey: 0.18 * k, kCIInputContrastKey: 1.0])
+            .applyingFilter("CIColorMatrix", parameters: ["inputBiasVector": CIVector(x: 0, y: 0, z: 0.05 * k, w: 0)])
         return white.applyingFilter("CIBlendWithMask",
             parameters: [kCIInputBackgroundImageKey: img, kCIInputMaskImageKey: toothMask])
     }
@@ -295,7 +332,8 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         let extent = mixed.extent
         if teeth > 0 { mixed = whiten(mixed) }
         if blur > 0, let m = mask {
-            let fit = m.transformed(by: CGAffineTransform(scaleX: extent.width / m.extent.width,
+            let soft = m.clampedToExtent().applyingGaussianBlur(sigma: 2).cropped(to: m.extent)
+            let fit = soft.transformed(by: CGAffineTransform(scaleX: extent.width / m.extent.width,
                                                           y: extent.height / m.extent.height))
             // Làm mờ trên ảnh thu nhỏ 1/4 rồi phóng lại: nhẹ hơn nhiều
             let small = mixed.transformed(by: CGAffineTransform(scaleX: 0.25, y: 0.25))
@@ -333,7 +371,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         let dt = Date().timeIntervalSince(mark)
         if dt >= 1 {
             let signal = rtt < 20 && dropped == 0 ? "Tốt" : (rtt < 60 ? "Trung bình" : "Yếu")
-            show("Bản 3 · mờ \(Int(blur))% · răng \(Int(teeth))% · mặt: \(lips.count)\n" + String(format: "%dx%d · %.0f fps · %.1f Mbps\n%@ · trễ mạng %.0f ms · bỏ %d khung · %@",
+            show("Bản 4 · mờ \(Int(blur))% · răng \(Int(teeth))% · mặt: \(lips.count)\n" + String(format: "%dx%d · %.0f fps · %.1f Mbps\n%@ · trễ mạng %.0f ms · bỏ %d khung · %@",
                         ow, oh, Double(frames) / dt, Double(bytes) * 8 / dt / 1e6, link, rtt, dropped, signal))
             frames = 0; bytes = 0; dropped = 0; mark = Date()
         }
